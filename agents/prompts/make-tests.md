@@ -9,7 +9,7 @@ Add tests for the change you’re working on.
 git diff --name-only
 ```
 
-2. Propose 3–6 tests (happy path + edge + error/regression). Confirm priorities.
+2. Prioritize changed behavior, likely regressions, and meaningful failure cases.
 
 3. Write tests following existing patterns (no excessive mocking).
 

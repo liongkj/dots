@@ -22,7 +22,7 @@ git diff "$BASE"...HEAD
 - Summarize what changed and why
 - Call out risky areas and missing tests
 - Note style/maintainability issues only when they matter
-- If PR is large: ask what to prioritize
+- For large PRs, review the highest-risk changes first and report any gaps.
 
 4. Output
 - Summary (purpose + risk)

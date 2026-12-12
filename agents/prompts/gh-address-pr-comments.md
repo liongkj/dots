@@ -23,12 +23,12 @@ gh api repos/{OWNER}/{REPO}/pulls/{PR_NUMBER}/comments
 gh api repos/{OWNER}/{REPO}/issues/{PR_NUMBER}/comments
 ```
 
-4. Present a numbered list of actionable items (prefer file+line refs). Ask user which to handle.
+4. Identify actionable comments in the requested scope. Ask only about conflicting or unclear requirements.
 
-5. For each selected item:
+5. For each in-scope item
 - Show relevant code context
 - Make the smallest correct change
-- Add/update tests when needed
+- Add or update tests when needed and run the relevant checks. Report any unverified items.
 
 6. Summary
 ```bash

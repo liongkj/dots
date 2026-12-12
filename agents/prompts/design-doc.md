@@ -13,16 +13,11 @@ Format implementation plans as structured design documents for technical review 
 
 ### 1. Gather Context
 
-Ask the user:
-- What problem are you solving?
-- What's the current state/pain points?
-- Any constraints or requirements?
-
-Research the codebase if needed to understand existing patterns.
+Use the request and repository to identify the problem, current behavior and constraints. Ask only for missing decisions that block the design.
 
 ### 2. Generate Design Doc
 
-Output the design doc using this exact structure:
+Adapt the following sections to the design.
 
 ---
 
@@ -103,33 +98,11 @@ Relevant links, detailed figures, or additional context.
 
 ### 3. Iterate
 
-After generating:
-- Ask if any sections need expansion
-- Clarify open questions
-- Refine based on feedback
+Check that the plan covers the stated goals and explains how to verify each outcome. Record unresolved decisions.
 
 ## Rules
 
-- Keep language concise, sacrifice grammar for brevity
 - No fake case studies or made-up numbers
 - Include realistic implementation phases
 - Always include a testing phase
-- List unresolved questions at the end
-- Use tables for comparisons
 - Include code snippets or diagrams where helpful
-
-## Output Format
-
-```
-# {Project Name} Design Doc
-
-[Full document as specified above]
-
----
-
-Open questions to discuss:
-1. ...
-2. ...
-
-Ready to refine any section or proceed to implementation?
-```
