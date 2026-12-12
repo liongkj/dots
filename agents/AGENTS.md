@@ -4,7 +4,7 @@
 
 ## Testing
 - Do not mock tests just to make them pass.
-- When in plan mode, always include writing tests.
+- In plans, include verification appropriate to the change.
 
 ## Git workflow
 - Never use `git add .`; select files one at a time.
@@ -14,8 +14,6 @@
 ## Writing and content
 - Do not use emojis in pull requests.
 - Do not make up fake case studies or numbers.
-- Sacrifice grammar for the sake of concision.
-- List any unresolved questions at the end, if any.
 
 ## Autonomy
 - Default to action; only ask when a decision is truly blocking.

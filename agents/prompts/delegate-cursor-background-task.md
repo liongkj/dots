@@ -10,5 +10,6 @@ Create a GitHub issue or Linear ticket with `@cursor` in the body to hand off wo
    - Repo name and relevant file paths
    - Links to related issues, PRs, or docs
    - Any context needed to work autonomously
+   - Acceptance criteria, verification commands and expected outcomes
 3. Include `@cursor` in the body
-4. Report the URL
+4. Read back the ticket and check its project, scope, assignment marker and acceptance criteria. Report the URL.

@@ -15,12 +15,13 @@ Never overwrite the source recording. Do not upload or publish a result without 
 
 ## Inputs
 
-Ask only for missing inputs that block the edit: the recording, an optional finished post or outline, optional images/screenshots/B-roll, and the target shape when it matters. Use a word-level transcript from an available transcription tool. The helper accepts the simple JSON formats in [references/transcript-format.md](references/transcript-format.md). Do not put credentials or source media in the skill or repository.
+Ask only for missing inputs that block the edit: the recording, an optional finished post or outline, optional images/screenshots/B-roll, and the target shape when it matters. For editing, use a word-level transcript from an available transcription tool. The helper accepts the simple JSON formats in [references/transcript-format.md](references/transcript-format.md). Do not put credentials or source media in the skill or repository.
 
 ## Workflow
 
 1. Inspect the recording and supplied post. Identify the intended message, useful sections, repeated takes, and likely image moments. Preserve the spoken order by default.
-2. Extract audio if the transcription tool needs it:
+   For analysis alone, use native audio or video when available and authorized. Skip extraction and transcription unless the requested evidence needs them.
+2. For a timed edit, extract audio if the transcription tool needs it:
 
    ```bash
    ffmpeg -hide_banner -y -i recording.mov -vn -ac 1 -ar 16000 source-audio.wav
