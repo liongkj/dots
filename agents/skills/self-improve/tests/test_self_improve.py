@@ -4,9 +4,11 @@ import contextlib
 import importlib.util
 import io
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 
 
@@ -51,6 +53,82 @@ class SelfImproveTest(unittest.TestCase):
             agent_role="",
             agent_nickname="",
         )
+
+    def test_compressed_rollout_and_stale_plain_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self.write_rollout(Path(tmp), [
+                {"type": "event_msg", "payload": {"type": "user_message", "message": "Hello"}}
+            ])
+            subprocess.run(["zstd", "-q", "--rm", str(path)], check=True)
+            for indexed in (path, Path(str(path) + ".zst")):
+                self.assertEqual(self.module.collect_user_messages(self.thread(indexed)), ["Hello"])
+
+    def test_archive_discovery_when_indexed_file_moved(self):
+        original = self.module.CODEX_HOME
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            archive = root / "archived_sessions"
+            archive.mkdir()
+            path = archive / "rollout-thread-test.jsonl.zst"
+            path.touch()
+            try:
+                self.module.CODEX_HOME = root
+                row = self.thread(root / "sessions" / "rollout-thread-test.jsonl")
+                self.assertEqual(self.module.rollout_path_for_thread(row), path)
+            finally:
+                self.module.CODEX_HOME = original
+
+    def test_coverage_excludes_missing_and_invalid_transcripts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            good = self.write_rollout(root, [])
+            broken = root / "broken.jsonl.zst"
+            broken.write_bytes(b"invalid archive")
+            rows = [self.thread(p) for p in (good, broken, root / "missing.jsonl")]
+            with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()):
+                readable = self.module.read_transcripts(rows, None)
+            self.assertEqual(len(readable), 1)
+            self.assertIn("1 read, 1 missing, 1 unreadable", out.getvalue())
+
+    def test_temporary_scope_is_not_a_preference(self):
+        self.assertFalse(self.module.looks_like_preference("Do not change the admin credentials in this PR."))
+        self.assertTrue(self.module.looks_like_preference("Never print or commit credential values."))
+
+    def test_support_counts_broadcast_once_and_later_repeat_again(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            threads = []
+            for i, stamp in enumerate(["08:16:10", "08:16:14", "12:00:00"]):
+                folder = Path(tmp) / str(i)
+                folder.mkdir()
+                path = self.write_rollout(folder, [{
+                    "type": "event_msg", "timestamp": f"2026-12-03T{stamp}Z",
+                    "payload": {"type": "user_message", "message": "Never print or commit credential values."}
+                }])
+                threads.append(replace(self.thread(path, title=f"Job {i}"), thread_id=str(i)))
+            proposals = self.module.collect_proposals(threads, min_support=1)
+            self.assertEqual([p.support for p in proposals], [2])
+
+    def test_audit_attributes_only_the_relevant_instruction(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in ("review-tool", "review-tool-extra"):
+                folder = root / name
+                folder.mkdir()
+                (folder / "SKILL.md").write_text(f"---\nname: {name}\n---\n")
+            path = self.write_rollout(root, [
+                {"type": "event_msg", "payload": {"type": "user_message", "message": msg}}
+                for msg in ["Use $review-tool.", "Always run $review-tool-extra before submitting changes.",
+                            "Never print or commit credential values."]
+            ])
+            original = self.module.SKILL_ROOTS
+            try:
+                self.module.SKILL_ROOTS = (root,)
+                self.module.load_skill_records.cache_clear()
+                proposals, _ = self.module.collect_skill_audit_proposals([self.thread(path)], skill_name=None, min_support=1)
+                self.assertEqual([Path(p.target).parent.name for p in proposals], ["review-tool-extra"])
+            finally:
+                self.module.SKILL_ROOTS = original
+                self.module.load_skill_records.cache_clear()
 
     def test_collects_legacy_and_current_direct_user_messages(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -49,7 +49,7 @@ This skill depends on Codex's local session system (`~/.codex/state_5.sqlite` pl
 ## Source Of Truth
 
 - Treat `~/.codex/state_5.sqlite` as the authoritative session index.
-- Use each row's `threads.rollout_path` to load full rollout JSONL transcripts from `~/.codex/sessions/...` or `~/.codex/archived_sessions/...`.
+- Read each indexed rollout from `~/.codex/sessions` or `~/.codex/archived_sessions`. Compressed `.jsonl.zst` transcripts require the `zstd` executable. Check the coverage counts before interpreting a report.
 - Read direct user text from both legacy `event_msg.user_message` records and current `response_item.message` records. For current records, accept `user.text` and exclude injected skill, plugin, environment, and instruction items.
 - When ambient browser state, response annotations, referenced conversations, app context, or file context wraps a `## My request:` section, mine only that request. Do not treat wrapper instructions or quoted context as user preferences.
 - Treat `~/.codex/session_index.jsonl` as an incomplete convenience index, not the source of truth.
@@ -60,11 +60,11 @@ This skill depends on Codex's local session system (`~/.codex/state_5.sqlite` pl
 - Default to propose-first. Do not patch `SKILL.md`, project `AGENTS.md`, or global `~/.codex/AGENTS.md` until the user explicitly approves the proposed edits.
 - Separate facts from inference. Every proposal must cite one or more concrete thread IDs plus timestamps and rollout paths.
 - Do not overfit one-off phrasing. Prefer repeated corrections, repeated style/tooling requests, and instructions that are likely to recur.
-- Treat `Support` as deduped thread clusters, not raw thread IDs, so same-day retries of one task do not inflate one proposal.
+- Treat `Support` as deduped thread clusters, not raw thread IDs, so same-day retries of one task do not inflate one proposal. Identical messages sent within five minutes across tasks count once for the same proposal.
 - Use `Confidence` to suppress one-off task noise. If a proposal still reads like a transient implementation ask, inspect its cited sessions with `show` before patching.
 - Keep proposal buckets disjoint. If a preference belongs in a project `AGENTS.md`, do not also copy the same rule into global `~/.codex/AGENTS.md` unless it clearly applies across repos.
 - For project proposals, infer the nearest target `AGENTS.md` from the session `cwd`. Resolve deleted worktrees to a current repository with the same repository name when possible. Never propose a new instruction file inside a stale or deleted task directory.
-- For skill proposals, map edits to an existing skill folder under the configured skill roots when the transcript or cwd makes that unambiguous; otherwise propose a new skill path under `~/.codex/skills/<name>/SKILL.md`.
+- For skill proposals, use the correction itself, a single explicit skill invocation in the same message, or the owning skill directory. Skip ambiguous matches and instructions limited to the current task.
 - Use `skill-audit` when the question is “which existing skills should be improved?” because it suppresses suggestions already present in each target `SKILL.md` and emits only uncovered rules per skill.
 
 ### scripts/
