@@ -7,8 +7,10 @@ import json
 import os
 import re
 import sqlite3
+import subprocess
+import sys
 from collections import defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from pathlib import Path
@@ -207,6 +209,7 @@ class ThreadRecord:
     rollout_path: str
     agent_role: str
     agent_nickname: str
+    messages: tuple[tuple[int | None, str], ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -217,6 +220,8 @@ class Evidence:
     rollout_path: str
     cwd: str
     cluster_key: str
+    message: str
+    sent_at: int | None
 
 
 @dataclass
@@ -225,6 +230,24 @@ class Proposal:
     target: str
     suggestion: str
     evidence: list[Evidence] = field(default_factory=list)
+
+    def record(self, thread: ThreadRecord, message: str, sent_at: int | None) -> None:
+        key = thread_cluster_key(thread, self.target)
+        for item in self.evidence:
+            if item.thread_id == thread.thread_id:
+                return
+            # The same instruction sent to concurrent tasks is one signal.
+            if (
+                sent_at is not None and item.sent_at is not None
+                and abs(sent_at - item.sent_at) <= 5 * 60
+                and message == item.message
+            ):
+                key = item.cluster_key
+        self.evidence.append(Evidence(
+            thread_id=thread.thread_id, title=thread.title, updated_at=thread.updated_at,
+            rollout_path=thread.rollout_path, cwd=thread.cwd, cluster_key=key,
+            message=message, sent_at=sent_at,
+        ))
 
     @property
     def support(self) -> int:
@@ -483,27 +506,50 @@ def fetch_thread_by_id(db_path: Path, thread_id: str) -> ThreadRecord | None:
 
 def find_orphan_rollout(thread_id: str) -> Path | None:
     for root in (CODEX_HOME / "sessions", CODEX_HOME / "archived_sessions"):
-        for candidate in root.rglob(f"*{thread_id}.jsonl"):
-            return candidate
+        for candidate in root.rglob(f"*{thread_id}.jsonl*"):
+            if candidate.name.endswith((f"{thread_id}.jsonl", f"{thread_id}.jsonl.zst")):
+                return candidate
     return None
 
 
+def rollout_lines(path: Path) -> Iterable[str]:
+    if path.suffix != ".zst":
+        with path.open(encoding="utf-8") as handle:
+            yield from handle
+        return
+
+    # Stream large archives and check the exit status even after valid JSON lines.
+    with subprocess.Popen(
+        ["zstd", "-dcq", "--", str(path)], stdout=subprocess.PIPE, encoding="utf-8"
+    ) as process:
+        assert process.stdout is not None
+        with process.stdout:
+            yield from process.stdout
+        if process.wait():
+            raise OSError(f"Cannot decompress {path}")
+
+
 def iter_rollout_events(path: Path) -> Iterable[dict[str, Any]]:
-    with path.open("r", encoding="utf-8") as handle:
-        for line_no, line in enumerate(handle, start=1):
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                yield json.loads(line)
-            except json.JSONDecodeError as exc:
-                raise SystemExit(f"Bad JSON in {path}:{line_no}: {exc}") from exc
+    for line_no, line in enumerate(rollout_lines(path), start=1):
+        if not line.strip():
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"Bad JSON in {path}:{line_no}: {exc}") from exc
+        if not isinstance(event, dict) or not isinstance(event.get("payload", {}), dict):
+            raise ValueError(f"Invalid event in {path}:{line_no}")
+        yield event
 
 
 def rollout_path_for_thread(thread: ThreadRecord) -> Path | None:
     path = Path(thread.rollout_path)
-    if path.exists():
+    if path.is_file():
         return path
+    if path.suffix == ".jsonl":
+        compressed = path.with_suffix(".jsonl.zst")
+        if compressed.is_file():
+            return compressed
     return find_orphan_rollout(thread.thread_id)
 
 
@@ -531,29 +577,62 @@ def direct_response_user_message(payload: dict[str, Any]) -> str:
     return message
 
 
-def collect_user_messages(thread: ThreadRecord) -> list[str]:
-    if (thread.title or "").lstrip().startswith(AUTOMATED_THREAD_TITLE_PREFIXES):
-        return []
-
-    path = rollout_path_for_thread(thread)
-    if path is None:
-        return []
-
-    messages: list[str] = []
+def user_messages(path: Path) -> Iterable[tuple[int | None, str]]:
     for event in iter_rollout_events(path):
         payload = event.get("payload") or {}
         if event.get("type") == "response_item":
             message = direct_response_user_message(payload)
-            if message:
-                messages.append(message)
+        elif event.get("type") == "event_msg" and payload.get("type") == "user_message":
+            message = normalize_user_message(str(payload.get("message") or ""))
+            if message.startswith("<skill>") or SKIP_USER_MESSAGE_RE.search(message):
+                continue
+        else:
             continue
+        if message:
+            stamp = event.get("timestamp")
+            when = None
+            if isinstance(stamp, str):
+                try:
+                    when = int(datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp())
+                except ValueError:
+                    pass
+            yield when, message
 
-        if event.get("type") != "event_msg" or payload.get("type") != "user_message":
+
+def thread_messages(thread: ThreadRecord) -> Iterable[tuple[int | None, str]]:
+    if thread.messages is not None:
+        return thread.messages
+    if (thread.title or "").lstrip().startswith(AUTOMATED_THREAD_TITLE_PREFIXES):
+        return ()
+    path = rollout_path_for_thread(thread)
+    return user_messages(path) if path else ()
+
+
+def collect_user_messages(thread: ThreadRecord) -> list[str]:
+    return [message for _, message in thread_messages(thread)]
+
+
+def read_transcripts(rows: list[ThreadRecord], query: str | None) -> list[ThreadRecord]:
+    readable = []
+    missing = unreadable = excluded = 0
+    for row in rows:
+        if (row.title or "").lstrip().startswith(AUTOMATED_THREAD_TITLE_PREFIXES):
+            excluded += 1
             continue
-        message = normalize_user_message(str(payload.get("message") or ""))
-        if message and not message.startswith("<skill>") and not SKIP_USER_MESSAGE_RE.search(message):
-            messages.append(message)
-    return messages
+        path = rollout_path_for_thread(row)
+        if path is None:
+            missing += 1
+            continue
+        try:
+            messages = tuple(user_messages(path))
+        except (OSError, ValueError) as exc:
+            print(f"Skipping {row.thread_id} ({path}): {exc}", file=sys.stderr)
+            unreadable += 1
+            continue
+        readable.append(replace(row, rollout_path=str(path), messages=messages))
+    print(f"Transcript coverage ({len(rows)} indexed): {len(readable)} read, "
+          f"{missing} missing, {unreadable} unreadable, {excluded} automated.\n")
+    return [row for row in readable if query_matches_thread(row, query)]
 
 
 def query_matches_thread(thread: ThreadRecord, query: str | None) -> bool:
@@ -734,6 +813,12 @@ def split_sentences(message: str) -> Iterable[str]:
 
 def looks_like_preference(sentence: str) -> bool:
     lowered = sentence.lower()
+    if re.search(
+        r"\b(?:in|for|during|on) this (?:pr|pull request|task|session|run|branch|ticket|change)\b"
+        r"|\b(?:for now|just this once|this time only)\b",
+        lowered,
+    ):
+        return False
     if NOISY_SNIPPET_RE.search(sentence):
         return False
     if any(token in lowered for token in TRANSIENT_ERROR_TOKENS):
@@ -868,7 +953,7 @@ def infer_skill_path(sentence: str, cwd: str, skills: list[str]) -> str:
 
     lowered = sentence.lower()
     for name in skills:
-        if name not in lowered:
+        if not skill_pattern(name).search(lowered):
             continue
         for root in SKILL_ROOTS:
             candidate = root / name / "SKILL.md"
@@ -908,9 +993,8 @@ def classify_bucket(sentence: str, thread: ThreadRecord, skills: list[str]) -> t
     return "Project AGENTS.md", infer_project_agents_path(cwd)
 
 
-def extract_preference_signals(thread: ThreadRecord) -> list[tuple[str, str]]:
-    signals: list[tuple[str, str]] = []
-    for message in collect_user_messages(thread):
+def extract_preference_signals(thread: ThreadRecord) -> Iterable[tuple[str, str, str, int | None]]:
+    for sent_at, message in thread_messages(thread):
         if not message:
             continue
         if len(message) > 5000:
@@ -926,8 +1010,7 @@ def extract_preference_signals(thread: ThreadRecord) -> list[tuple[str, str]]:
                 continue
             suggestion = normalize_suggestion(sentence)
             if len(suggestion) >= 25:
-                signals.append((sentence, suggestion))
-    return signals
+                yield sentence, suggestion, message, sent_at
 
 
 def collect_proposals(rows: list[ThreadRecord], min_support: int) -> list[Proposal]:
@@ -935,24 +1018,14 @@ def collect_proposals(rows: list[ThreadRecord], min_support: int) -> list[Propos
     grouped: dict[tuple[str, str, str], Proposal] = {}
 
     for thread in rows:
-        for raw_sentence, suggestion in extract_preference_signals(thread):
+        for raw_sentence, suggestion, message, sent_at in extract_preference_signals(thread):
             bucket, target = classify_bucket(raw_sentence, thread, skills)
             key = (bucket, target, suggestion.lower())
             proposal = grouped.setdefault(
                 key,
                 Proposal(bucket=bucket, target=target, suggestion=suggestion),
             )
-            if not any(item.thread_id == thread.thread_id for item in proposal.evidence):
-                proposal.evidence.append(
-                    Evidence(
-                        thread_id=thread.thread_id,
-                        title=thread.title,
-                        updated_at=thread.updated_at,
-                        rollout_path=thread.rollout_path,
-                        cwd=thread.cwd,
-                        cluster_key=thread_cluster_key(thread, target),
-                    )
-                )
+            proposal.record(thread, message, sent_at)
 
     proposals = [
         proposal
@@ -1009,15 +1082,28 @@ def configure_skill_roots(extra_roots: Iterable[Path] = ()) -> None:
     load_skill_records.cache_clear()
 
 
-def skill_matches_thread(skill: SkillRecord, thread: ThreadRecord, user_messages: list[str]) -> bool:
-    haystack = " ".join(
-        [
-            thread.title or "",
-            thread.cwd or "",
-            *user_messages,
-        ]
-    ).lower()
-    return any(alias and alias in haystack for alias in skill.aliases)
+@lru_cache(maxsize=1024)
+def skill_pattern(alias: str) -> re.Pattern:
+    return re.compile(r"(?<![\w-])" + re.escape(alias) + r"(?![\w-])", re.IGNORECASE)
+
+
+def instruction_skill(skills: list[SkillRecord], cwd: str, sentence: str, message: str) -> SkillRecord | None:
+    # A list of tools elsewhere in a thread cannot attribute a correction.
+    names_skill = bool(re.search(r"\bskills?\b", sentence, re.IGNORECASE))
+    direct = [
+        skill for skill in skills
+        if any(
+            skill_pattern(alias).search(sentence)
+            for alias in skill.aliases
+            if names_skill or "-" in alias or alias.startswith(("$", "/"))
+        )
+    ]
+    if direct:
+        return direct[0] if len(direct) == 1 else None
+    invoked = [s for s in skills if skill_pattern("$" + s.name).search(message)]
+    if invoked:
+        return invoked[0] if len(invoked) == 1 else None
+    return next((s for s in skills if Path(cwd).is_relative_to(s.path.parent)), None)
 
 
 def suggestion_already_documented(skill: SkillRecord, suggestion: str) -> bool:
@@ -1060,35 +1146,15 @@ def collect_skill_audit_proposals(
     grouped: dict[tuple[str, str], Proposal] = {}
 
     for thread in rows:
-        user_messages = collect_user_messages(thread)
-        if not user_messages:
-            continue
-        suggestions = [suggestion for _, suggestion in extract_preference_signals(thread)]
-        if not suggestions:
-            continue
-
-        for skill in selected_skills:
-            if not skill_matches_thread(skill, thread, user_messages):
+        for sentence, suggestion, message, sent_at in extract_preference_signals(thread):
+            skill = instruction_skill(all_skills, thread.cwd, sentence, message)
+            if not skill or skill not in selected_skills or suggestion_already_documented(skill, suggestion):
                 continue
-            for suggestion in suggestions:
-                if suggestion_already_documented(skill, suggestion):
-                    continue
-                key = (str(skill.path), suggestion.lower())
-                proposal = grouped.setdefault(
-                    key,
-                    Proposal(bucket="Skills", target=str(skill.path), suggestion=suggestion),
-                )
-                if not any(item.thread_id == thread.thread_id for item in proposal.evidence):
-                    proposal.evidence.append(
-                        Evidence(
-                            thread_id=thread.thread_id,
-                            title=thread.title,
-                            updated_at=thread.updated_at,
-                            rollout_path=thread.rollout_path,
-                            cwd=thread.cwd,
-                            cluster_key=thread_cluster_key(thread, str(skill.path)),
-                        )
-                    )
+            key = (str(skill.path), suggestion.lower())
+            proposal = grouped.setdefault(
+                key, Proposal(bucket="Skills", target=str(skill.path), suggestion=suggestion)
+            )
+            proposal.record(thread, message, sent_at)
 
     proposals = [
         proposal
@@ -1140,7 +1206,7 @@ def emit_skill_audit_report(
             evidence_bits = []
             for item in proposal.evidence[:3]:
                 evidence_bits.append(
-                    f"{item.thread_id} | {shorten(item.title, 60)} | {to_utc(item.updated_at)} | {item.rollout_path}"
+                    f"{item.thread_id} | {shorten(item.title, 60)} | {to_utc(item.sent_at or item.updated_at)} | {item.rollout_path}"
                 )
             print(f"- Proposal: {proposal.suggestion}")
             print(f"  Support: {proposal.support} thread cluster(s)")
@@ -1222,7 +1288,7 @@ def emit_dream_report(
             evidence_bits = []
             for item in proposal.evidence[:3]:
                 evidence_bits.append(
-                    f"{item.thread_id} | {shorten(item.title, 60)} | {to_utc(item.updated_at)} | {item.rollout_path}"
+                    f"{item.thread_id} | {shorten(item.title, 60)} | {to_utc(item.sent_at or item.updated_at)} | {item.rollout_path}"
                 )
             print(f"- Target: `{proposal.target}`")
             print(f"  Proposal: {proposal.suggestion}")
@@ -1248,7 +1314,7 @@ def cmd_dream(args: argparse.Namespace) -> None:
         days=args.days,
         top_level_only=True,
     )
-    rows = [row for row in rows if query_matches_thread(row, args.query)]
+    rows = read_transcripts(rows, args.query)
     proposals = [
         proposal
         for proposal in collect_proposals(rows, min_support=args.min_support)
@@ -1275,7 +1341,7 @@ def cmd_skill_audit(args: argparse.Namespace) -> None:
         days=args.days,
         top_level_only=True,
     )
-    rows = [row for row in rows if query_matches_thread(row, args.query)]
+    rows = read_transcripts(rows, args.query)
     proposals, selected_skills = collect_skill_audit_proposals(
         rows,
         skill_name=args.skill,
@@ -1369,7 +1435,10 @@ def build_parser() -> argparse.ArgumentParser:
 def main() -> None:
     parser = build_parser()
     args = parser.parse_args()
-    args.func(args)
+    try:
+        args.func(args)
+    except (OSError, ValueError) as exc:
+        raise SystemExit(str(exc)) from exc
 
 
 if __name__ == "__main__":
